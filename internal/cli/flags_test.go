@@ -189,7 +189,7 @@ func TestEveryConfigFieldHasAFlag(t *testing.T) {
 	want := []string{
 		"interface", "mode", "src-ip", "dst-ip", "src-mac", "dst-mac",
 		"src-port", "dst-port", "vary-dst-port", "flows", "flow-order",
-		"packet-size", "vlan", "ethertype", "payload-byte",
+		"packet-size", "vlan", "ethertype", "payload-byte", "payload",
 		"duration", "pps", "bps", "queues",
 		"rx-mode", "rx-port", "rx-cidr",
 		"pcap", "pcap-timing", "pcap-loop", "pcap-memory",
@@ -239,5 +239,98 @@ func TestBPSLiftsTheDefaultPacketCap(t *testing.T) {
 	got, _ = parse(t, "--bps", "1G", "--pps", "500k")
 	if got.PPS != 500_000 || got.BPS != 1e9 {
 		t.Errorf("both limits given: pps=%d bps=%d, want 500000/1e9", got.PPS, got.BPS)
+	}
+}
+
+func TestPortRangePacketSizeRangeAndPayloadFlags(t *testing.T) {
+	got, err := parse(t,
+		"--interface", "eth0",
+		"--dst-ip", "192.0.2.10",
+		"--src-port", "53,1024-65535",
+		"--dst-port", "53,443,8000-8080",
+		"--packet-size", "1030-1428",
+		"--payload", "QUIC",
+		"--no-tui",
+	)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if got.SrcPort != 53 || got.SrcPortRange != "53,1024-65535" {
+		t.Errorf("src-port = (%d, %q), want (53, 53,1024-65535)", got.SrcPort, got.SrcPortRange)
+	}
+	if got.DstPort != 53 || got.DstPortRange != "53,443,8000-8080" {
+		t.Errorf("dst-port = (%d, %q), want (53, 53,443,8000-8080)", got.DstPort, got.DstPortRange)
+	}
+	if got.PacketSize != 1030 || got.PacketSizeMax != 1428 {
+		t.Errorf("packet-size = (%d, %d), want (1030, 1428)", got.PacketSize, got.PacketSizeMax)
+	}
+	if got.Payload != config.PayloadQUIC {
+		t.Errorf("payload = %q, want quic", got.Payload)
+	}
+	if err := got.Validate(); err != nil {
+		t.Fatalf("Validate() = %v", err)
+	}
+
+	// Single ports leave *PortRange empty.
+	single, err := parse(t, "--src-port", "2000", "--dst-port", "8080", "--packet-size", "1400", "--payload", "dns")
+	if err != nil {
+		t.Fatalf("Execute single: %v", err)
+	}
+	if single.SrcPort != 2000 || single.SrcPortRange != "" || single.DstPort != 8080 || single.DstPortRange != "" {
+		t.Errorf("single ports unexpected: %+v", single)
+	}
+	if single.PacketSize != 1400 || single.PacketSizeMax != 0 || single.Payload != config.PayloadDNS {
+		t.Errorf("single size/payload unexpected: size=%d max=%d payload=%q", single.PacketSize, single.PacketSizeMax, single.Payload)
+	}
+
+	// Invalid values fail cleanly.
+	for _, args := range [][]string{
+		{"--src-port", "65535-1024"},
+		{"--dst-port", "0"},
+		{"--packet-size", "1428-1030"},
+		{"--packet-size", "big"},
+	} {
+		if _, err := parse(t, args...); err == nil {
+			t.Errorf("parse(%v) should fail", args)
+		}
+	}
+}
+
+func TestSrcIPCIDRFlag(t *testing.T) {
+	v4, err := parse(t,
+		"--interface", "eth0",
+		"--src-ip", "10.0.0.0/24",
+		"--dst-ip", "192.0.2.10",
+		"--flows", "256",
+		"--flow-order", "random",
+		"--no-tui",
+	)
+	if err != nil {
+		t.Fatalf("Execute v4: %v", err)
+	}
+	if v4.SrcIP != "10.0.0.0/24" {
+		t.Errorf("SrcIP = %q, want 10.0.0.0/24", v4.SrcIP)
+	}
+	if err := v4.Validate(); err != nil {
+		t.Fatalf("Validate v4 = %v", err)
+	}
+
+	v6, err := parse(t,
+		"--interface", "eth0",
+		"--src-ip", "2603:c021:c00f:f801:0:1eda:1e8c:c60/64",
+		"--dst-ip", "2001:db8::10",
+		"--packet-size", "66",
+		"--flows", "1000",
+		"--flow-order", "random",
+		"--no-tui",
+	)
+	if err != nil {
+		t.Fatalf("Execute v6: %v", err)
+	}
+	if v6.SrcIP != "2603:c021:c00f:f801:0:1eda:1e8c:c60/64" {
+		t.Errorf("SrcIP = %q, want IPv6 CIDR", v6.SrcIP)
+	}
+	if err := v6.Validate(); err != nil {
+		t.Fatalf("Validate v6 = %v", err)
 	}
 }

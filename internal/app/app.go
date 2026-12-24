@@ -224,8 +224,8 @@ func printPlan(out io.Writer, cfg *config.Config, p *Prepared) {
 	fmt.Fprintf(out, "pattern       %s  %s\n", cfg.Mode, info.PacketSizes)
 
 	if cfg.UsesIPStack() {
-		fmt.Fprintf(out, "source        %s / %s\n", r.SrcIP, r.SrcMAC)
-		fmt.Fprintf(out, "destination   %s port %d\n", r.Dst, cfg.DstPort)
+		fmt.Fprintf(out, "source        %s / %s\n", r.SrcPrefix(), r.SrcMAC)
+		fmt.Fprintf(out, "destination   %s port %s\n", r.Dst, cfg.DstPortDisplay())
 		fmt.Fprintf(out, "next hop      %s (%s)\n", macOr(r.DstMAC), nextHopDesc(r))
 		fmt.Fprintf(out, "flows         %d\n", cfg.Flows)
 	} else if r.DstMAC != nil {

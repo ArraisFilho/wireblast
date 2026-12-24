@@ -141,14 +141,15 @@ func planNone(cfg *config.Config) FilterPlan {
 }
 
 func planGeneratedFlow(cfg *config.Config, res *discovery.Resolved) (FilterPlan, error) {
-	if res == nil || !res.SrcIP.IsValid() || !res.Dst.IsValid() {
+	srcPrefix := res.SrcPrefix()
+	if res == nil || !srcPrefix.IsValid() || !res.Dst.IsValid() {
 		return FilterPlan{}, fmt.Errorf(
 			"--rx-mode generated-flow needs the run's source and destination addresses to be resolved first")
 	}
-	src := hostPrefix(res.SrcIP)
+	src := srcPrefix.String()
 	dst := res.Dst.String()
 	fam := "IPv4"
-	if res.SrcIP.Is6() {
+	if srcPrefix.Addr().Is6() {
 		fam = "IPv6"
 	}
 
@@ -159,7 +160,7 @@ func planGeneratedFlow(cfg *config.Config, res *discovery.Resolved) (FilterPlan,
 	// this works for both IPv4 and IPv6.
 	hw := steering(cfg,
 		packetio.MatchSrcIP(res.Dst),
-		packetio.MatchDstIP(netip.PrefixFrom(res.SrcIP, res.SrcIP.BitLen())))
+		packetio.MatchDstIP(srcPrefix))
 	return FilterPlan{
 		receives: true,
 		Matches:  []afxdp.Match{afxdp.MatchFlow(dst, src)},
@@ -328,12 +329,6 @@ func portList(ports []uint16) string {
 		parts[i] = fmt.Sprint(p)
 	}
 	return strings.Join(parts, ",")
-}
-
-// hostPrefix renders a single address as a host prefix (a /32 for IPv4, a /128
-// for IPv6), the form go-afxdp's CIDR matchers expect.
-func hostPrefix(a netip.Addr) string {
-	return netip.PrefixFrom(a, a.BitLen()).String()
 }
 
 // Receives reports whether a plan takes any traffic from the kernel at all.

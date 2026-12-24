@@ -88,6 +88,19 @@ const (
 	FlowRandom     FlowOrder = "random"
 )
 
+// PayloadMode selects how the packet payload is generated.
+type PayloadMode string
+
+const (
+	PayloadPattern PayloadMode = "pattern" // repeating PayloadByte (default)
+	PayloadRandom  PayloadMode = "random"  // high-entropy random bytes
+	PayloadQUIC    PayloadMode = "quic"    // QUIC v1 Long Header + random payload
+	PayloadDNS     PayloadMode = "dns"     // valid DNS query header
+)
+
+// PayloadModes lists every payload mode in menu order.
+var PayloadModes = []PayloadMode{PayloadPattern, PayloadRandom, PayloadQUIC, PayloadDNS}
+
 // Frame-size limits, in total Ethernet frame bytes including the 4-byte FCS.
 // See the package docs on PacketSize for exactly what that means.
 const (
@@ -127,33 +140,38 @@ type Config struct {
 
 	Mode Mode
 
-	// Addressing. DstIP accepts a single address or a CIDR.
+	// Addressing. SrcIP and DstIP each accept a single address or a CIDR.
 	SrcIP  string
 	DstIP  string
 	SrcMAC string
 	DstMAC string
 
 	// Ports and flows.
-	SrcPort     uint16
-	DstPort     uint16
-	VaryDstPort bool
-	Flows       int
-	FlowOrder   FlowOrder
+	SrcPort      uint16
+	DstPort      uint16
+	SrcPortRange string // optional port list/range spec, e.g. "53,1024-65535"
+	DstPortRange string // optional port list/range spec, e.g. "53,1024-65535"
+	VaryDstPort  bool
+	Flows        int
+	FlowOrder    FlowOrder
 
 	// PacketSize is the total Ethernet frame size in bytes INCLUDING the
 	// 4-byte FCS — the number packet-generator people mean by "64-byte
 	// packets". Wireblast writes PacketSize-FCSLen bytes into each frame and
 	// the NIC appends the FCS. Ignored in pcap mode, and overridden per packet
-	// in imix mode.
-	PacketSize int
+	// in imix mode. When PacketSizeMax > PacketSize, each packet's total frame
+	// size is chosen uniformly in [PacketSize, PacketSizeMax].
+	PacketSize    int
+	PacketSizeMax int
 
 	// VLAN is an 802.1Q VLAN ID (1-4094), or 0 for untagged. A tag adds 4
 	// bytes of header inside PacketSize.
 	VLAN int
 
-	// Raw-mode fields.
-	EtherType   int // EtherType for ModeRaw
-	PayloadByte int // repeating payload byte for ModeRaw
+	// Raw-mode and payload fields.
+	EtherType   int         // EtherType for ModeRaw
+	PayloadByte int         // repeating payload byte for PayloadPattern / ModeRaw
+	Payload     PayloadMode // payload generator: pattern (default), random, quic, dns
 
 	// Run control.
 	Duration time.Duration // 0 means run until stopped
@@ -210,6 +228,7 @@ func Default() Config {
 		PacketSize:      64,
 		EtherType:       0x88b5, // IEEE 802 local experimental EtherType 1
 		PayloadByte:     0x5a,
+		Payload:         PayloadPattern,
 		Duration:        30 * time.Second,
 		PPS:             DefaultPPS,
 		RxMode:          RxNone,
@@ -236,6 +255,45 @@ func (c *Config) UsesFlows() bool { return c.UsesIPStack() }
 // Transmits reports whether the run puts any packets on the wire. Only
 // ModeReceive does not.
 func (c *Config) Transmits() bool { return c.Mode != ModeReceive }
+
+// PacketSizeRange returns the inclusive [min, max] Ethernet frame size range.
+// For fixed-size configurations max equals min.
+func (c *Config) PacketSizeRange() (int, int) {
+	if c.PacketSizeMax > 0 {
+		return c.PacketSize, c.PacketSizeMax
+	}
+	return c.PacketSize, c.PacketSize
+}
+
+// IsVariablePacketSize reports whether a variable packet size range is active.
+func (c *Config) IsVariablePacketSize() bool {
+	return c.PacketSizeMax > c.PacketSize
+}
+
+// EffectivePayload returns the active PayloadMode, treating an empty string as
+// PayloadPattern.
+func (c *Config) EffectivePayload() PayloadMode {
+	if c.Payload == "" {
+		return PayloadPattern
+	}
+	return c.Payload
+}
+
+// SrcPortDisplay returns the human-readable source port or port range.
+func (c *Config) SrcPortDisplay() string {
+	if c.SrcPortRange != "" {
+		return c.SrcPortRange
+	}
+	return fmt.Sprintf("%d", c.SrcPort)
+}
+
+// DstPortDisplay returns the human-readable destination port or port range.
+func (c *Config) DstPortDisplay() string {
+	if c.DstPortRange != "" {
+		return c.DstPortRange
+	}
+	return fmt.Sprintf("%d", c.DstPort)
+}
 
 // FrameBytes is the number of bytes Wireblast writes into a UMEM frame for a
 // given total frame size, i.e. everything except the FCS the NIC appends.
@@ -298,25 +356,45 @@ func (c *Config) Validate() error {
 				"(total Ethernet frame bytes, including the 4-byte FCS)%s",
 				c.PacketSize, c.Mode, vlanNote(c.VLAN), lo, MaxPacketSize, why)
 		}
+		if c.PacketSizeMax != 0 {
+			if c.PacketSizeMax < c.PacketSize {
+				bad("--packet-size range %d-%d is invalid; minimum must not exceed maximum",
+					c.PacketSize, c.PacketSizeMax)
+			} else if c.PacketSizeMax > MaxPacketSize {
+				bad("--packet-size %d-%d is out of range for --mode %s%s; use %d-%d "+
+					"(total Ethernet frame bytes, including the 4-byte FCS)",
+					c.PacketSize, c.PacketSizeMax, c.Mode, vlanNote(c.VLAN), lo, MaxPacketSize)
+			}
+		}
 	}
 
 	if c.UsesFlows() {
 		if c.Flows < 1 {
 			bad("--flows %d is invalid; use 1 or more (1 means a single flow)", c.Flows)
 		}
-		var src netip.Addr
-		if c.SrcIP != "" {
-			a, err := parseHostIP(c.SrcIP)
-			if err != nil {
-				bad("--src-ip %q is not an IP address", c.SrcIP)
+		if c.SrcPortRange != "" {
+			if _, err := ParsePortSet(c.SrcPortRange); err != nil {
+				bad("--src-port %q is invalid: %v", c.SrcPortRange, err)
 			}
-			src = a
+		}
+		if c.DstPortRange != "" {
+			if _, err := ParsePortSet(c.DstPortRange); err != nil {
+				bad("--dst-port %q is invalid: %v", c.DstPortRange, err)
+			}
+		}
+		var src netip.Prefix
+		if c.SrcIP != "" {
+			p, err := ParseIPOrCIDR(c.SrcIP)
+			if err != nil {
+				bad("--src-ip %q is not an IP address or CIDR: %v", c.SrcIP, err)
+			}
+			src = p
 		}
 		if c.DstIP == "" {
 			bad("--dst-ip is required for --mode %s (an IPv4 or IPv6 address or CIDR)", c.Mode)
 		} else if dst, err := ParseDst(c.DstIP); err != nil {
 			bad("--dst-ip %q is not an IP address or CIDR: %v", c.DstIP, err)
-		} else if src.IsValid() && src.Is4() != dst.Addr().Is4() {
+		} else if src.IsValid() && src.Addr().Is4() != dst.Addr().Is4() {
 			bad("--src-ip %s and --dst-ip %s are different address families; "+
 				"use the same family for both", c.SrcIP, c.DstIP)
 		}
@@ -330,6 +408,9 @@ func (c *Config) Validate() error {
 	// 0-255 would silently truncate rather than do what was asked.
 	if c.PayloadByte < 0 || c.PayloadByte > 255 {
 		bad("--payload-byte %d is out of range; use 0-255", c.PayloadByte)
+	}
+	if !validPayloadMode(c.EffectivePayload()) {
+		bad("--payload %q is not one of %s", c.Payload, joinPayloadModes())
 	}
 
 	if c.SrcMAC != "" {
@@ -489,8 +570,8 @@ func (c *Config) IsIPv6() bool {
 	if p, err := ParseDst(c.DstIP); err == nil {
 		return p.Addr().Is6()
 	}
-	if a, err := ParseHostIP(c.SrcIP); err == nil {
-		return a.Is6()
+	if p, err := ParseIPOrCIDR(c.SrcIP); err == nil {
+		return p.Addr().Is6()
 	}
 	return false
 }
@@ -525,6 +606,26 @@ func joinModes() string {
 func joinRxModes() string {
 	s := ""
 	for i, m := range RxModes {
+		if i > 0 {
+			s += ", "
+		}
+		s += string(m)
+	}
+	return s
+}
+
+func validPayloadMode(p PayloadMode) bool {
+	for _, v := range PayloadModes {
+		if v == p {
+			return true
+		}
+	}
+	return false
+}
+
+func joinPayloadModes() string {
+	s := ""
+	for i, m := range PayloadModes {
 		if i > 0 {
 			s += ", "
 		}

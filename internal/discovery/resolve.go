@@ -47,6 +47,7 @@ type Resolved struct {
 
 	SrcMAC net.HardwareAddr
 	SrcIP  netip.Addr
+	Src    netip.Prefix
 	Dst    netip.Prefix
 
 	DstMAC    net.HardwareAddr
@@ -58,6 +59,21 @@ type Resolved struct {
 
 	// Notes are informational lines for the review screen.
 	Notes []string
+}
+
+// SrcPrefix returns the resolved source prefix, falling back to SrcIP as a
+// host prefix (/32 or /128) when Src is unset.
+func (r *Resolved) SrcPrefix() netip.Prefix {
+	if r == nil {
+		return netip.Prefix{}
+	}
+	if r.Src.IsValid() {
+		return r.Src
+	}
+	if r.SrcIP.IsValid() {
+		return netip.PrefixFrom(r.SrcIP, r.SrcIP.BitLen())
+	}
+	return netip.Prefix{}
 }
 
 // NeedsDstMACError is returned when the destination cannot be resolved
@@ -231,11 +247,12 @@ func resolveDst(s Source, r *Resolved, cfg *config.Config, opts Options) error {
 // as the destination, since that is the one return traffic can come back to.
 func resolveSrcIP(r *Resolved, cfg *config.Config, dst netip.Prefix) error {
 	if cfg.SrcIP != "" {
-		ip, err := config.ParseHostIP(cfg.SrcIP)
+		p, err := config.ParseIPOrCIDR(cfg.SrcIP)
 		if err != nil {
 			return fmt.Errorf("--src-ip: %w", err)
 		}
-		r.SrcIP = ip
+		r.Src = p
+		r.SrcIP = firstUsable(p)
 		return nil
 	}
 	v6 := dst.Addr().Is6()
@@ -254,10 +271,12 @@ func resolveSrcIP(r *Resolved, cfg *config.Config, dst netip.Prefix) error {
 	for _, p := range addrs {
 		if p.Contains(dst.Addr()) {
 			r.SrcIP = p.Addr()
+			r.Src = netip.PrefixFrom(r.SrcIP, r.SrcIP.BitLen())
 			return nil
 		}
 	}
 	r.SrcIP = addrs[0].Addr()
+	r.Src = netip.PrefixFrom(r.SrcIP, r.SrcIP.BitLen())
 	if len(addrs) > 1 {
 		r.Notes = append(r.Notes, fmt.Sprintf(
 			"%s has %d %s addresses; using %s (override with --src-ip)",

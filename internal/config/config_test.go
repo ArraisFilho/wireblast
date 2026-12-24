@@ -93,17 +93,29 @@ func TestValidate(t *testing.T) {
 		{"no dst", func(c *Config) { c.DstIP = "" }, "--dst-ip is required"},
 		{"bad dst", func(c *Config) { c.DstIP = "not-an-ip" }, "--dst-ip"},
 		{"dst cidr ok", func(c *Config) { c.DstIP = "10.0.0.0/24" }, ""},
+		{"src cidr ok", func(c *Config) { c.SrcIP = "10.0.0.0/24" }, ""},
+		{"src and dst cidr ok", func(c *Config) { c.SrcIP, c.DstIP = "10.0.0.0/24", "192.0.2.0/24" }, ""},
 		{"ipv6 ok", func(c *Config) {
 			c.SrcIP, c.DstIP, c.PacketSize = "2001:db8::1", "2001:db8::2", 66
 		}, ""},
 		{"ipv6 cidr ok", func(c *Config) {
 			c.SrcIP, c.DstIP, c.PacketSize = "2001:db8::1", "2001:db8::/64", 66
 		}, ""},
+		{"ipv6 src cidr ok", func(c *Config) {
+			c.SrcIP, c.DstIP, c.PacketSize = "2603:c021:c00f:f801:0:1eda:1e8c:c60/64", "2001:db8::2", 66
+		}, ""},
+		{"ipv6 src and dst cidr ok", func(c *Config) {
+			c.SrcIP, c.DstIP, c.PacketSize = "2603:c021:c00f:f801:0:1eda:1e8c:c60/64", "2001:db8::/64", 66
+		}, ""},
 		{"mixed family rejected", func(c *Config) { c.DstIP = "2001:db8::1" }, "different address families"},
+		{"mixed family src cidr rejected", func(c *Config) {
+			c.SrcIP, c.DstIP, c.PacketSize = "2603:c021:c00f:f801::/64", "192.0.2.10", 66
+		}, "different address families"},
 		{"ipv6 needs a bigger minimum frame", func(c *Config) {
 			c.SrcIP, c.DstIP, c.PacketSize = "2001:db8::1", "2001:db8::2", 64
 		}, "use 66-9018"},
 		{"bad src", func(c *Config) { c.SrcIP = "300.1.1.1" }, "--src-ip"},
+		{"bad src cidr", func(c *Config) { c.SrcIP = "10.0.0.0/33" }, "--src-ip"},
 
 		{"bad src mac", func(c *Config) { c.SrcMAC = "zz:zz" }, "--src-mac"},
 		{"bad dst mac", func(c *Config) { c.DstMAC = "1:2:3" }, "--dst-mac"},
@@ -116,6 +128,25 @@ func TestValidate(t *testing.T) {
 		{"payload byte high", func(c *Config) { c.PayloadByte = 999 }, "--payload-byte"},
 		{"payload byte negative", func(c *Config) { c.PayloadByte = -1 }, "--payload-byte"},
 		{"payload byte 255 ok", func(c *Config) { c.PayloadByte = 255 }, ""},
+
+		{"payload pattern ok", func(c *Config) { c.Payload = PayloadPattern }, ""},
+		{"payload random ok", func(c *Config) { c.Payload = PayloadRandom }, ""},
+		{"payload quic ok", func(c *Config) { c.Payload = PayloadQUIC }, ""},
+		{"payload dns ok", func(c *Config) { c.Payload = PayloadDNS }, ""},
+		{"payload empty ok", func(c *Config) { c.Payload = "" }, ""},
+		{"payload invalid", func(c *Config) { c.Payload = "http" }, "--payload"},
+
+		{"packet size range ok", func(c *Config) { c.PacketSize, c.PacketSizeMax = 1030, 1428 }, ""},
+		{"packet size range ipv6 ok", func(c *Config) {
+			c.SrcIP, c.DstIP, c.PacketSize, c.PacketSizeMax = "2001:db8::1", "2001:db8::2", 1030, 1428
+		}, ""},
+		{"packet size range min > max", func(c *Config) { c.PacketSize, c.PacketSizeMax = 1428, 1030 }, "minimum must not exceed maximum"},
+		{"packet size range max huge", func(c *Config) { c.PacketSize, c.PacketSizeMax = 1030, 9019 }, "--packet-size 1030-9019"},
+
+		{"src port range ok", func(c *Config) { c.SrcPortRange = "53,1024-65535" }, ""},
+		{"dst port range ok", func(c *Config) { c.DstPortRange = "53,443,1024-65535" }, ""},
+		{"src port range invalid", func(c *Config) { c.SrcPortRange = "5000-1000" }, "--src-port"},
+		{"dst port range invalid", func(c *Config) { c.DstPortRange = "0" }, "--dst-port"},
 
 		{"pcap needs file", func(c *Config) { c.Mode = ModePCAP }, "--pcap is required"},
 		{"pcap ok", func(c *Config) { c.Mode, c.PCAPFile = ModePCAP, "x.pcap" }, ""},

@@ -11,6 +11,8 @@ import (
 	"encoding/binary"
 	"math"
 	"net/netip"
+
+	"github.com/atoonk/wireblast/internal/config"
 )
 
 // Flow is one flow's tuple. The other tuple components — IP protocol and VLAN
@@ -28,13 +30,18 @@ type Flow struct {
 // same tuples in the same order, whatever the queue count, which is what makes
 // a test reproducible and a capture comparable between runs.
 type FlowSpec struct {
-	SrcIP netip.Addr   // fixed for every flow
-	Dst   netip.Prefix // /32 for a single destination; wider to cycle
-	// SrcPort is the first source port; flow n uses SrcPort+n.
+	Src   netip.Prefix // /32 or /128 for a single source; wider to cycle
+	SrcIP netip.Addr   // fallback single source when Src is unset
+	Dst   netip.Prefix // /32 or /128 for a single destination; wider to cycle
+	// SrcPort is the first source port; flow n uses SrcPort+n unless SrcPorts
+	// is populated, in which case flows rotate/scatter through SrcPorts.
 	SrcPort uint16
-	// DstPort is the destination port. It is fixed unless VaryDstPort is set,
-	// because the usual test points many flows at one server port.
+	// DstPort is the destination port. It is fixed unless VaryDstPort is set or
+	// DstPorts is populated, because the usual test points many flows at one
+	// server port.
 	DstPort     uint16
+	SrcPorts    config.PortSet
+	DstPorts    config.PortSet
 	VaryDstPort bool
 	// Flows is how many distinct flows exist. Must be at least 1.
 	Flows int
@@ -46,7 +53,9 @@ type FlowSpec struct {
 	// stride is the scatter multiplier, which depends only on Flows. Zero
 	// means "not worked out yet", so a FlowSpec built by hand still behaves;
 	// the constructor fills it in so the search below does not run per packet.
-	stride int
+	stride        int
+	srcPortStride int
+	dstPortStride int
 }
 
 // At returns the tuple for flow n. n is taken modulo Flows, so callers may
@@ -61,13 +70,33 @@ func (s FlowSpec) At(n int) Flow {
 		n = scatter(n, flows, s.stride)
 	}
 
+	srcIP := s.SrcIP
+	if s.Src.IsValid() {
+		srcIP = nthAddr(s.Src, n)
+	}
+
 	f := Flow{
-		SrcIP:   s.SrcIP,
+		SrcIP:   srcIP,
 		DstIP:   nthAddr(s.Dst, n),
 		SrcPort: portAt(s.SrcPort, n),
 		DstPort: s.DstPort,
 	}
-	if s.VaryDstPort {
+	if srcCount := s.SrcPorts.Count(); srcCount > 0 {
+		idx := n
+		if s.Scatter && srcCount > 1 {
+			idx = scatter(n, srcCount, s.srcPortStride)
+		}
+		f.SrcPort = s.SrcPorts.At(idx)
+	}
+	if dstCount := s.DstPorts.Count(); dstCount > 0 {
+		idx := n
+		if s.Scatter && dstCount > 1 {
+			// Offset by half the range before scattering so identical src/dst
+			// port ranges don't pair the exact same port on every flow.
+			idx = scatter((n+dstCount/2)%dstCount, dstCount, s.dstPortStride)
+		}
+		f.DstPort = s.DstPorts.At(idx)
+	} else if s.VaryDstPort {
 		f.DstPort = portAt(s.DstPort, n)
 	}
 	return f

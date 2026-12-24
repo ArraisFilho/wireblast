@@ -366,8 +366,8 @@ func (m model) viewReview() string {
 		r.Link.Name, driverOr(r.Link.Driver), p.Runner.Queues()))
 	row("Receive mode", string(m.cfg.RxMode)+"  "+styleFaint.Render("("+info.Filter+")"))
 	if m.cfg.UsesIPStack() {
-		row("Source", fmt.Sprintf("%s  %s", r.SrcIP, styleFaint.Render(r.SrcMAC.String())))
-		row("Destination", fmt.Sprintf("%s  port %d", r.Dst, m.cfg.DstPort))
+		row("Source", fmt.Sprintf("%s  %s", r.SrcPrefix(), styleFaint.Render(r.SrcMAC.String())))
+		row("Destination", fmt.Sprintf("%s  port %s", r.Dst, m.cfg.DstPortDisplay()))
 		row("Next hop", fmt.Sprintf("%s  %s", macOr(r.DstMAC), styleFaint.Render("("+nextHopDesc(r)+")")))
 		row("Flows", itoa(m.cfg.Flows))
 	} else if r.DstMAC != nil {

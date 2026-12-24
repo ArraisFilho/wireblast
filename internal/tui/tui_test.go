@@ -1192,3 +1192,31 @@ func TestToggleProblemsKey(t *testing.T) {
 		t.Error("w again should hide them")
 	}
 }
+
+func TestSrcIPFieldAcceptsSingleAndCIDR(t *testing.T) {
+	var srcField field
+	for _, f := range allFields {
+		if f.key == "src-ip" {
+			srcField = f
+			break
+		}
+	}
+	if srcField.key == "" {
+		t.Fatal("src-ip field not found")
+	}
+
+	c := config.Default()
+	for _, valid := range []string{"", "10.0.0.1", "10.0.0.0/24", "2603:c021:c00f:f801:0:1eda:1e8c:c60/64", "2001:db8::1"} {
+		if err := srcField.set(&c, valid); err != nil {
+			t.Errorf("src-ip field rejected valid %q: %v", valid, err)
+		}
+		if c.SrcIP != valid {
+			t.Errorf("SrcIP = %q, want %q", c.SrcIP, valid)
+		}
+	}
+	for _, bad := range []string{"not-an-ip", "10.0.0.0/33", "2001:db8::/129"} {
+		if err := srcField.set(&c, bad); err == nil {
+			t.Errorf("src-ip field accepted invalid %q", bad)
+		}
+	}
+}

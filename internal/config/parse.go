@@ -10,12 +10,13 @@ import (
 	"strings"
 )
 
-// ParseDst parses a destination given as either a bare IPv4 address or an IPv4
-// CIDR, and returns it as a prefix. A bare address becomes a /32.
-func ParseDst(s string) (netip.Prefix, error) {
+// ParseIPOrCIDR parses an IPv4 or IPv6 address given as either a bare host
+// address or a CIDR prefix, returning it as a masked prefix. A bare address
+// becomes a /32 (IPv4) or /128 (IPv6).
+func ParseIPOrCIDR(s string) (netip.Prefix, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return netip.Prefix{}, errors.New("empty destination")
+		return netip.Prefix{}, errors.New("empty address")
 	}
 	if strings.Contains(s, "/") {
 		p, err := netip.ParsePrefix(s)
@@ -41,6 +42,15 @@ func ParseDst(s string) (netip.Prefix, error) {
 		return netip.Prefix{}, err
 	}
 	return netip.PrefixFrom(a, a.BitLen()), nil // /32 for v4, /128 for v6
+}
+
+// ParseDst parses a destination given as either a bare IPv4/IPv6 address or a
+// CIDR, and returns it as a masked prefix. A bare address becomes a /32 or /128.
+func ParseDst(s string) (netip.Prefix, error) {
+	if strings.TrimSpace(s) == "" {
+		return netip.Prefix{}, errors.New("empty destination")
+	}
+	return ParseIPOrCIDR(s)
 }
 
 // parseHostIP parses a bare IPv4 or IPv6 address, normalising a v4-mapped v6
@@ -320,4 +330,183 @@ func ParsePorts(s string) ([]uint16, error) {
 		return nil, errors.New("no ports given")
 	}
 	return out, nil
+}
+
+// PortRange is an inclusive [Min, Max] range of L4 ports (1-65535).
+type PortRange struct {
+	Min uint16
+	Max uint16
+}
+
+// PortSet is an ordered list of port ranges parsed from a port specification
+// such as "9000", "53,443", or "53,1024-65535".
+type PortSet struct {
+	Ranges []PortRange
+	total  int
+}
+
+// ParsePortSet parses a comma-separated list of single ports and inclusive
+// min-max ranges, e.g. "53,1024-65535". Port 0 is rejected.
+func ParsePortSet(s string) (PortSet, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return PortSet{}, errors.New("empty port specification")
+	}
+	parts := strings.Split(s, ",")
+	ranges := make([]PortRange, 0, len(parts))
+	total := 0
+	for _, raw := range parts {
+		part := strings.TrimSpace(raw)
+		if part == "" {
+			return PortSet{}, fmt.Errorf("empty entry in port list %q", s)
+		}
+		if strings.Contains(part, "-") {
+			bounds := strings.Split(part, "-")
+			if len(bounds) != 2 {
+				return PortSet{}, fmt.Errorf("%q is not a valid port range (use min-max)", part)
+			}
+			lo, err := parsePortNum(bounds[0])
+			if err != nil {
+				return PortSet{}, fmt.Errorf("%q in port range %q: %w", bounds[0], part, err)
+			}
+			hi, err := parsePortNum(bounds[1])
+			if err != nil {
+				return PortSet{}, fmt.Errorf("%q in port range %q: %w", bounds[1], part, err)
+			}
+			if lo > hi {
+				return PortSet{}, fmt.Errorf("port range %d-%d has min > max", lo, hi)
+			}
+			ranges = append(ranges, PortRange{Min: lo, Max: hi})
+			total += int(hi) - int(lo) + 1
+		} else {
+			p, err := parsePortNum(part)
+			if err != nil {
+				return PortSet{}, err
+			}
+			ranges = append(ranges, PortRange{Min: p, Max: p})
+			total++
+		}
+	}
+	return PortSet{Ranges: ranges, total: total}, nil
+}
+
+func parsePortNum(s string) (uint16, error) {
+	s = strings.TrimSpace(s)
+	n, err := strconv.ParseUint(s, 10, 16)
+	if err != nil || n == 0 {
+		return 0, fmt.Errorf("%q is not a valid port number (1-65535)", s)
+	}
+	return uint16(n), nil
+}
+
+// Count returns the total number of ports represented by the PortSet.
+func (ps PortSet) Count() int {
+	if ps.total > 0 {
+		return ps.total
+	}
+	total := 0
+	for _, r := range ps.Ranges {
+		if r.Max >= r.Min {
+			total += int(r.Max) - int(r.Min) + 1
+		}
+	}
+	return total
+}
+
+// IsSingle reports whether the PortSet contains exactly one port.
+func (ps PortSet) IsSingle() bool {
+	return ps.Count() == 1
+}
+
+// First returns the first port in the PortSet, or 0 if empty.
+func (ps PortSet) First() uint16 {
+	if len(ps.Ranges) == 0 {
+		return 0
+	}
+	return ps.Ranges[0].Min
+}
+
+// At returns the i-th port in the PortSet (modulo Count). Returns 0 if empty.
+func (ps PortSet) At(i int) uint16 {
+	total := ps.Count()
+	if total == 0 {
+		return 0
+	}
+	idx := ((i % total) + total) % total
+	for _, r := range ps.Ranges {
+		span := int(r.Max) - int(r.Min) + 1
+		if idx < span {
+			return uint16(int(r.Min) + idx)
+		}
+		idx -= span
+	}
+	return ps.Ranges[0].Min
+}
+
+// Contains reports whether p is included in any range of the PortSet.
+func (ps PortSet) Contains(p uint16) bool {
+	for _, r := range ps.Ranges {
+		if p >= r.Min && p <= r.Max {
+			return true
+		}
+	}
+	return false
+}
+
+// String renders the PortSet in canonical comma-separated form.
+func (ps PortSet) String() string {
+	parts := make([]string, len(ps.Ranges))
+	for i, r := range ps.Ranges {
+		if r.Min == r.Max {
+			parts[i] = strconv.Itoa(int(r.Min))
+		} else {
+			parts[i] = fmt.Sprintf("%d-%d", r.Min, r.Max)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+// ParsePacketSize parses a packet size specification: either a single integer
+// (e.g. "1400", returning 1400, 0) or an inclusive min-max range (e.g.
+// "1030-1428", returning 1030, 1428). A degenerate range like "1400-1400"
+// collapses to a fixed size (1400, 0).
+func ParsePacketSize(s string) (minSize, maxSize int, err error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, 0, errors.New("empty packet size")
+	}
+	if !strings.Contains(s, "-") {
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return 0, 0, fmt.Errorf("%q is not a packet size", s)
+		}
+		return n, 0, nil
+	}
+	parts := strings.Split(s, "-")
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("%q is not a valid packet size range (use min-max)", s)
+	}
+	lo, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil {
+		return 0, 0, fmt.Errorf("%q is not a valid packet size range", s)
+	}
+	hi, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil {
+		return 0, 0, fmt.Errorf("%q is not a valid packet size range", s)
+	}
+	if lo > hi {
+		return 0, 0, fmt.Errorf("packet size range %d-%d has min > max", lo, hi)
+	}
+	if lo == hi {
+		return lo, 0, nil
+	}
+	return lo, hi, nil
+}
+
+// FormatPacketSize renders a packet size or range as a string.
+func FormatPacketSize(minSize, maxSize int) string {
+	if maxSize > minSize {
+		return fmt.Sprintf("%d-%d", minSize, maxSize)
+	}
+	return strconv.Itoa(minSize)
 }

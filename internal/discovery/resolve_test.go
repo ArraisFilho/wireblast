@@ -412,6 +412,40 @@ func TestSourceIPSelection(t *testing.T) {
 	if r.SrcIP != addr("203.0.113.7") {
 		t.Errorf("SrcIP = %v, want the explicit 203.0.113.7", r.SrcIP)
 	}
+	if r.SrcPrefix() != pfx("203.0.113.7/32") {
+		t.Errorf("SrcPrefix = %v, want 203.0.113.7/32", r.SrcPrefix())
+	}
+
+	// An explicit --src-ip CIDR resolves to the masked prefix and first usable IP.
+	cfg = base(func(c *config.Config) { c.SrcIP = "10.0.0.5/24" })
+	r, err = Resolve(s, cfg, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.SrcPrefix() != pfx("10.0.0.0/24") {
+		t.Errorf("SrcPrefix = %v, want 10.0.0.0/24", r.SrcPrefix())
+	}
+	if r.SrcIP != addr("10.0.0.1") {
+		t.Errorf("SrcIP = %v, want 10.0.0.1", r.SrcIP)
+	}
+
+	// IPv6 --src-ip CIDR resolves to the masked /64 prefix.
+	cfg = base(func(c *config.Config) {
+		c.SrcIP = "2603:c021:c00f:f801:0:1eda:1e8c:c60/64"
+		c.DstIP = "2001:db8::10"
+		c.DstMAC = "aa:bb:cc:dd:ee:ff"
+		c.PacketSize = 66
+	})
+	r, err = Resolve(s, cfg, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.SrcPrefix() != pfx("2603:c021:c00f:f801::/64") {
+		t.Errorf("SrcPrefix = %v, want 2603:c021:c00f:f801::/64", r.SrcPrefix())
+	}
+	if r.SrcIP != addr("2603:c021:c00f:f801::") {
+		t.Errorf("SrcIP = %v, want 2603:c021:c00f:f801::", r.SrcIP)
+	}
 
 	// Otherwise prefer the address on the destination's subnet...
 	cfg = base(func(c *config.Config) { c.DstIP = "10.2.9.9" })

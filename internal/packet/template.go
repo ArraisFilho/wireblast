@@ -481,6 +481,56 @@ func (t *Template) SetFrameLen(n int) error {
 	return nil
 }
 
+// SetPayload fills the current payload slice (bytes after HeaderLen up to
+// frameLen) via fillFn and repairs the L4 checksum when one is maintained
+// (IPv6 UDP, IPv4/IPv6 TCP).
+func (t *Template) SetPayload(fillFn func(dst []byte)) {
+	if fillFn == nil {
+		return
+	}
+	fillFn(t.buf[t.lay.HeaderLen:t.frameLen])
+	if t.lay.L4CksumOff >= 0 {
+		t.recomputeL4Checksum()
+	}
+}
+
+// SetFrameLenAndPayload updates the frame length and fills the payload in a
+// single pass so any maintained L4 checksum (IPv6 UDP, IPv4/IPv6 TCP) is
+// recomputed at most once per packet.
+func (t *Template) SetFrameLenAndPayload(n int, fillFn func(dst []byte)) error {
+	if n < t.lay.HeaderLen {
+		return fmt.Errorf("packet: frame length %d is smaller than the %d-byte header", n, t.lay.HeaderLen)
+	}
+	if n > len(t.buf) {
+		return fmt.Errorf("packet: frame length %d exceeds the %d-byte template capacity", n, len(t.buf))
+	}
+	lenChanged := n != t.frameLen
+	if lenChanged {
+		old := t.frameLen
+		t.frameLen = n
+		if t.lay.HasIP {
+			if t.lay.Is6 {
+				binary.BigEndian.PutUint16(t.buf[t.lay.IPLenOff:], uint16(n-t.lay.L4Off))
+			} else {
+				oldIPLen := uint16(old - t.lay.L3Off)
+				newIPLen := uint16(n - t.lay.L3Off)
+				binary.BigEndian.PutUint16(t.buf[t.lay.IPLenOff:], newIPLen)
+				t.patchIPChecksum(func(c uint16) uint16 { return ReplaceU16(c, oldIPLen, newIPLen) })
+			}
+			if t.lay.L4LenOff >= 0 {
+				binary.BigEndian.PutUint16(t.buf[t.lay.L4LenOff:], uint16(n-t.lay.L4Off))
+			}
+		}
+	}
+	if fillFn != nil {
+		fillFn(t.buf[t.lay.HeaderLen:t.frameLen])
+	}
+	if (lenChanged || fillFn != nil) && t.lay.L4CksumOff >= 0 {
+		t.recomputeL4Checksum()
+	}
+	return nil
+}
+
 func (t *Template) patchIPChecksum(f func(uint16) uint16) {
 	if t.lay.IPCksumOff < 0 {
 		return

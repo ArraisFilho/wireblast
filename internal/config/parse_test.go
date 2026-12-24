@@ -178,6 +178,7 @@ func TestParseDst(t *testing.T) {
 		{"2001:db8::1", "2001:db8::1/128", false},
 		{"2001:db8::/32", "2001:db8::/32", false},
 		{"2001:db8::5/64", "2001:db8::/64", false}, // masked
+		{"2603:c021:c00f:f801:0:1eda:1e8c:c60/64", "2603:c021:c00f:f801::/64", false},
 		{"", "", true},
 		{"nope", "", true},
 		{"10.0.0.0/33", "", true},
@@ -234,5 +235,88 @@ func TestParsePorts(t *testing.T) {
 		if _, err := ParsePorts(bad); err == nil {
 			t.Errorf("ParsePorts(%q) should fail", bad)
 		}
+	}
+}
+
+func TestParsePortSet(t *testing.T) {
+	ps, err := ParsePortSet("53,1024-65535")
+	if err != nil {
+		t.Fatalf("ParsePortSet: %v", err)
+	}
+	if got, want := ps.Count(), 1+(65535-1024+1); got != want {
+		t.Errorf("Count() = %d, want %d", got, want)
+	}
+	if ps.IsSingle() {
+		t.Error("IsSingle() should be false for multi-port range")
+	}
+	if ps.First() != 53 {
+		t.Errorf("First() = %d, want 53", ps.First())
+	}
+	if ps.At(0) != 53 || ps.At(1) != 1024 || ps.At(2) != 1025 || ps.At(ps.Count()-1) != 65535 {
+		t.Errorf("unexpected At() values: [0]=%d [1]=%d [2]=%d [last]=%d",
+			ps.At(0), ps.At(1), ps.At(2), ps.At(ps.Count()-1))
+	}
+	// Wraps modulo Count and tolerates negative indices.
+	if ps.At(ps.Count()) != 53 || ps.At(-1) != 65535 {
+		t.Errorf("wraparound failed: At(Count)=%d At(-1)=%d", ps.At(ps.Count()), ps.At(-1))
+	}
+	if !ps.Contains(53) || !ps.Contains(1024) || !ps.Contains(65535) || ps.Contains(80) || ps.Contains(1023) {
+		t.Error("Contains() returned unexpected result")
+	}
+	if got := ps.String(); got != "53,1024-65535" {
+		t.Errorf("String() = %q, want 53,1024-65535", got)
+	}
+
+	// Single port and degenerate range.
+	single, err := ParsePortSet(" 9000 ")
+	if err != nil || !single.IsSingle() || single.First() != 9000 || single.Count() != 1 {
+		t.Fatalf("single port parse failed: %+v, err=%v", single, err)
+	}
+	degen, err := ParsePortSet("443-443")
+	if err != nil || !degen.IsSingle() || degen.First() != 443 {
+		t.Fatalf("degenerate range failed: %+v, err=%v", degen, err)
+	}
+
+	// Invalid specifications.
+	for _, bad := range []string{"", "0", "0-100", "65536", "1000-500", "53,", ",53", "10-20-30", "abc", "53,abc"} {
+		if _, err := ParsePortSet(bad); err == nil {
+			t.Errorf("ParsePortSet(%q) should fail", bad)
+		}
+	}
+}
+
+func TestParsePacketSize(t *testing.T) {
+	tests := []struct {
+		in      string
+		wantMin int
+		wantMax int
+		wantErr bool
+	}{
+		{"1400", 1400, 0, false},
+		{" 64 ", 64, 0, false},
+		{"1030-1428", 1030, 1428, false},
+		{" 1030 - 1428 ", 1030, 1428, false},
+		{"1400-1400", 1400, 0, false},
+		{"", 0, 0, true},
+		{"1428-1030", 0, 0, true},
+		{"100-200-300", 0, 0, true},
+		{"abc", 0, 0, true},
+		{"100-abc", 0, 0, true},
+	}
+	for _, tt := range tests {
+		lo, hi, err := ParsePacketSize(tt.in)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("ParsePacketSize(%q) error = %v, wantErr %v", tt.in, err, tt.wantErr)
+			continue
+		}
+		if err == nil && (lo != tt.wantMin || hi != tt.wantMax) {
+			t.Errorf("ParsePacketSize(%q) = (%d, %d), want (%d, %d)", tt.in, lo, hi, tt.wantMin, tt.wantMax)
+		}
+	}
+	if got := FormatPacketSize(1400, 0); got != "1400" {
+		t.Errorf("FormatPacketSize(1400, 0) = %q, want 1400", got)
+	}
+	if got := FormatPacketSize(1030, 1428); got != "1030-1428" {
+		t.Errorf("FormatPacketSize(1030, 1428) = %q, want 1030-1428", got)
 	}
 }

@@ -57,6 +57,7 @@ type Spec struct {
 	Cfg    *config.Config
 	SrcMAC [6]byte
 	DstMAC [6]byte
+	Src    netip.Prefix
 	SrcIP  netip.Addr
 	Dst    netip.Prefix
 
@@ -105,6 +106,15 @@ type flowGen struct {
 	sizes   []int
 	sizeIdx int
 
+	// varSize is true when --packet-size specifies a min-max range; each packet
+	// draws uniformly from [minFrame, maxFrame] via sizeRNG.
+	varSize  bool
+	minFrame int
+	sizeRNG  fastRNG
+
+	// payload, when non-nil, writes per-packet payloads (random, quic, dns).
+	payload *payloadFiller
+
 	avgWire  int
 	maxFrame int
 	describe string
@@ -112,26 +122,61 @@ type flowGen struct {
 
 func newFlowGen(s Spec, proto uint8, mix []MixEntry) (*flowGen, error) {
 	cfg := s.Cfg
-	if !s.SrcIP.IsValid() || !s.Dst.IsValid() {
+	src := s.Src
+	if !src.IsValid() && s.SrcIP.IsValid() {
+		src = netip.PrefixFrom(s.SrcIP, s.SrcIP.BitLen())
+	}
+	if !src.IsValid() || !s.Dst.IsValid() {
 		return nil, fmt.Errorf("generator: source and destination addresses must be set")
 	}
-	if s.SrcIP.Is4() != s.Dst.Addr().Is4() {
+	if src.Addr().Is4() != s.Dst.Addr().Is4() {
 		return nil, fmt.Errorf("generator: source %s and destination %s are different address families",
-			s.SrcIP, s.Dst)
+			src, s.Dst)
+	}
+
+	var srcPorts, dstPorts config.PortSet
+	if cfg.SrcPortRange != "" {
+		ps, err := config.ParsePortSet(cfg.SrcPortRange)
+		if err != nil {
+			return nil, fmt.Errorf("generator: --src-port %q: %w", cfg.SrcPortRange, err)
+		}
+		srcPorts = ps
+	}
+	if cfg.DstPortRange != "" {
+		ps, err := config.ParsePortSet(cfg.DstPortRange)
+		if err != nil {
+			return nil, fmt.Errorf("generator: --dst-port %q: %w", cfg.DstPortRange, err)
+		}
+		dstPorts = ps
+	}
+
+	scatterMode := cfg.FlowOrder == config.FlowRandom
+	spec := FlowSpec{
+		Src:         src,
+		SrcIP:       src.Addr(),
+		Dst:         s.Dst,
+		SrcPort:     cfg.SrcPort,
+		DstPort:     cfg.DstPort,
+		SrcPorts:    srcPorts,
+		DstPorts:    dstPorts,
+		VaryDstPort: cfg.VaryDstPort,
+		Flows:       max(cfg.Flows, 1),
+		Scatter:     scatterMode,
+		stride:      flowStride(cfg),
+	}
+	if scatterMode {
+		if c := srcPorts.Count(); c > 1 {
+			spec.srcPortStride = scatterStride(c)
+		}
+		if c := dstPorts.Count(); c > 1 {
+			spec.dstPortStride = scatterStride(c)
+		}
 	}
 
 	g := &flowGen{
-		spec: FlowSpec{
-			SrcIP:       s.SrcIP,
-			Dst:         s.Dst,
-			SrcPort:     cfg.SrcPort,
-			DstPort:     cfg.DstPort,
-			VaryDstPort: cfg.VaryDstPort,
-			Flows:       max(cfg.Flows, 1),
-			Scatter:     cfg.FlowOrder == config.FlowRandom,
-			stride:      flowStride(cfg),
-		},
-		cursor: newQueueCursor(s.Queue, s.Queues, max(cfg.Flows, 1)),
+		spec:    spec,
+		cursor:  newQueueCursor(s.Queue, s.Queues, max(cfg.Flows, 1)),
+		payload: newPayloadFiller(cfg.EffectivePayload(), 0),
 	}
 	switch proto {
 	case packet.ProtoUDP:
@@ -153,7 +198,7 @@ func newFlowGen(s Spec, proto uint8, mix []MixEntry) (*flowGen, error) {
 		// here, so --packet-size plays no part (it is not even range-checked).
 		minTotal := config.MinPacketSize
 		hdr := packet.EthHeaderLen + packet.IPv4HeaderLen + packet.UDPHeaderLen + config.FCSLen
-		if !s.SrcIP.Is4() {
+		if !src.Addr().Is4() {
 			hdr += packet.IPv6HeaderLen - packet.IPv4HeaderLen
 		}
 		if cfg.VLAN != 0 {
@@ -181,15 +226,26 @@ func newFlowGen(s Spec, proto uint8, mix []MixEntry) (*flowGen, error) {
 		}
 		frameLen = g.sizes[0]
 		g.describe = DescribeMix(effMix)
+	} else if cfg.IsVariablePacketSize() {
+		minTotal, maxTotal := cfg.PacketSizeRange()
+		frameLen = config.FrameBytes(minTotal)
+		maxFrame = config.FrameBytes(maxTotal)
+		g.varSize = true
+		g.minFrame = frameLen
+		g.sizeRNG = newFastRNG(uint64(s.Queue+1)*0x9e3779b97f4a7c15 ^ 0xbf58476d1ce4e5b9)
+		g.describe = fmt.Sprintf("variable %d-%d byte frames (mean %dB)", minTotal, maxTotal, (minTotal+maxTotal)/2)
 	} else {
 		g.describe = fmt.Sprintf("fixed %d-byte frames", cfg.PacketSize)
+	}
+	if p := cfg.EffectivePayload(); p != config.PayloadPattern {
+		g.describe += fmt.Sprintf(", payload %s", p)
 	}
 
 	first := g.spec.At(g.cursor.idx)
 	tmpl, err := packet.Build(packet.Spec{
 		SrcMAC: s.SrcMAC, DstMAC: s.DstMAC,
 		VLAN:        uint16(cfg.VLAN),
-		SrcIP:       s.SrcIP,
+		SrcIP:       first.SrcIP,
 		DstIP:       first.DstIP,
 		Proto:       proto,
 		SrcPort:     first.SrcPort,
@@ -205,13 +261,15 @@ func newFlowGen(s Spec, proto uint8, mix []MixEntry) (*flowGen, error) {
 	g.maxFrame = maxFrame
 
 	// The rate limiter's per-packet estimate: exact for fixed sizes, the mean
-	// for a mix (Settle corrects the difference afterwards).
+	// for a mix or variable range (Settle corrects the difference afterwards).
 	if g.sizes != nil {
 		total := 0
 		for _, n := range g.sizes {
 			total += n + wireOverhead
 		}
 		g.avgWire = total / len(g.sizes)
+	} else if g.varSize {
+		g.avgWire = (g.minFrame+g.maxFrame)/2 + wireOverhead
 	} else {
 		g.avgWire = frameLen + wireOverhead
 	}
@@ -245,7 +303,7 @@ const maxFrameTableBytes = 32 << 20
 // A mixed-size run is left alone: its size cycle turns independently of the
 // flow cycle, so the table would have to hold their combined period.
 func (g *flowGen) buildTable(queues, frameLen int) {
-	if g.sizes != nil || frameLen <= 0 {
+	if g.sizes != nil || g.varSize || g.payload != nil || frameLen <= 0 {
 		return
 	}
 	// The cursor steps by the queue count and wraps at the flow count, so this
@@ -308,14 +366,26 @@ func (g *flowGen) Next(frame []byte) (int, stats.Class) {
 	g.tmpl.SetSrcPort(f.SrcPort)
 	g.tmpl.SetDstPort(f.DstPort)
 
+	nextLen := g.tmpl.Len()
 	if g.sizes != nil {
-		// SetFrameLen only fails for a length outside the template's capacity,
-		// which the constructor already sized for; ignore it here rather than
-		// branch on an impossible error in the hot path.
-		_ = g.tmpl.SetFrameLen(g.sizes[g.sizeIdx])
+		nextLen = g.sizes[g.sizeIdx]
 		if g.sizeIdx++; g.sizeIdx == len(g.sizes) {
 			g.sizeIdx = 0
 		}
+	} else if g.varSize {
+		span := uint64(g.maxFrame - g.minFrame + 1)
+		nextLen = g.minFrame + int(g.sizeRNG.next()%span)
+	}
+
+	if g.payload != nil {
+		// SetFrameLenAndPayload updates length, fills the payload, and
+		// recomputes any maintained L4 checksum in a single pass.
+		_ = g.tmpl.SetFrameLenAndPayload(nextLen, g.payload.Fill)
+	} else if g.sizes != nil || g.varSize {
+		// SetFrameLen only fails for a length outside the template's capacity,
+		// which the constructor already sized for; ignore it here rather than
+		// branch on an impossible error in the hot path.
+		_ = g.tmpl.SetFrameLen(nextLen)
 	}
 	return g.tmpl.WriteTo(frame), g.class
 }
@@ -324,38 +394,73 @@ func (g *flowGen) AvgWireBytes() int { return g.avgWire }
 func (g *flowGen) MaxFrameLen() int  { return g.maxFrame }
 func (g *flowGen) Describe() string  { return g.describe }
 
-// rawGen emits a fixed Ethernet frame with a chosen EtherType and payload
-// pattern. There is nothing to vary, so it is the cheapest generator there is.
+// rawGen emits Ethernet frames with a chosen EtherType and payload pattern
+// (or dynamic payload / variable size range when configured).
 type rawGen struct {
 	tmpl     *packet.Template
-	frameLen int
+	minFrame int
+	maxFrame int
+	varSize  bool
+	sizeRNG  fastRNG
+	payload  *payloadFiller
+	avgWire  int
 	describe string
 }
 
 func newRawGen(s Spec) (*rawGen, error) {
 	cfg := s.Cfg
-	frameLen := config.FrameBytes(cfg.PacketSize)
+	minTotal, maxTotal := cfg.PacketSizeRange()
+	minFrame := config.FrameBytes(minTotal)
+	maxFrame := config.FrameBytes(maxTotal)
+	varSize := cfg.IsVariablePacketSize()
+
 	tmpl, err := packet.Build(packet.Spec{
 		SrcMAC: s.SrcMAC, DstMAC: s.DstMAC,
 		VLAN:        uint16(cfg.VLAN),
 		EtherType:   uint16(cfg.EtherType),
-		FrameLen:    frameLen,
+		FrameLen:    minFrame,
+		Cap:         maxFrame,
 		PayloadByte: byte(cfg.PayloadByte),
 	})
 	if err != nil {
 		return nil, err
 	}
+	desc := fmt.Sprintf("fixed %d-byte frames, EtherType 0x%04x", cfg.PacketSize, cfg.EtherType)
+	avgWire := minFrame + wireOverhead
+	if varSize {
+		desc = fmt.Sprintf("variable %d-%d byte frames (mean %dB), EtherType 0x%04x",
+			minTotal, maxTotal, (minTotal+maxTotal)/2, cfg.EtherType)
+		avgWire = (minFrame+maxFrame)/2 + wireOverhead
+	}
+	if p := cfg.EffectivePayload(); p != config.PayloadPattern {
+		desc += fmt.Sprintf(", payload %s", p)
+	}
 	return &rawGen{
 		tmpl:     tmpl,
-		frameLen: frameLen,
-		describe: fmt.Sprintf("fixed %d-byte frames, EtherType 0x%04x", cfg.PacketSize, cfg.EtherType),
+		minFrame: minFrame,
+		maxFrame: maxFrame,
+		varSize:  varSize,
+		sizeRNG:  newFastRNG(uint64(s.Queue+1)*0x9e3779b97f4a7c15 ^ 0x94d049bb133111eb),
+		payload:  newPayloadFiller(cfg.EffectivePayload(), 0),
+		avgWire:  avgWire,
+		describe: desc,
 	}, nil
 }
 
 func (g *rawGen) Next(frame []byte) (int, stats.Class) {
+	nextLen := g.tmpl.Len()
+	if g.varSize {
+		span := uint64(g.maxFrame - g.minFrame + 1)
+		nextLen = g.minFrame + int(g.sizeRNG.next()%span)
+	}
+	if g.payload != nil {
+		_ = g.tmpl.SetFrameLenAndPayload(nextLen, g.payload.Fill)
+	} else if g.varSize {
+		_ = g.tmpl.SetFrameLen(nextLen)
+	}
 	return g.tmpl.WriteTo(frame), stats.ClassOther
 }
 
-func (g *rawGen) AvgWireBytes() int { return g.frameLen + wireOverhead }
-func (g *rawGen) MaxFrameLen() int  { return g.frameLen }
+func (g *rawGen) AvgWireBytes() int { return g.avgWire }
+func (g *rawGen) MaxFrameLen() int  { return g.maxFrame }
 func (g *rawGen) Describe() string  { return g.describe }

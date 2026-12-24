@@ -301,3 +301,52 @@ func TestScatteredOrderIsScrambledButDeterministic(t *testing.T) {
 		}
 	}
 }
+
+func TestSrcCIDRCyclingAndScatter(t *testing.T) {
+	// IPv4 /24 source CIDR cycles through all 254 usable hosts (skipping .0 and .255).
+	seq := FlowSpec{
+		Src:     netip.MustParsePrefix("10.0.0.0/24"),
+		Dst:     netip.MustParsePrefix("192.0.2.10/32"),
+		SrcPort: 1024, DstPort: 9000, Flows: 254,
+	}
+	seenSrc := make(map[netip.Addr]bool, 254)
+	seqFlows := make(map[Flow]bool, 254)
+	for n := range 254 {
+		f := seq.At(n)
+		seenSrc[f.SrcIP] = true
+		seqFlows[f] = true
+	}
+	if len(seenSrc) != 254 {
+		t.Fatalf("IPv4 /24 src CIDR produced %d distinct source IPs, want 254", len(seenSrc))
+	}
+	if seenSrc[ip4("10.0.0.0")] || seenSrc[ip4("10.0.0.255")] {
+		t.Fatal("network or broadcast address must not be used as source IP")
+	}
+	if seq.At(254).SrcIP != seq.At(0).SrcIP {
+		t.Error("source IP cycle should wrap after 254 usable hosts")
+	}
+
+	// Random/scattered mode visits the exact same flow set in scrambled order.
+	rnd := seq
+	rnd.Scatter = true
+	rndFlows := make(map[Flow]bool, 254)
+	consecutive := 0
+	for n := range 254 {
+		f := rnd.At(n)
+		rndFlows[f] = true
+		if n > 0 && f.SrcIP == rnd.At(n-1).SrcIP.Next() {
+			consecutive++
+		}
+	}
+	if len(rndFlows) != len(seqFlows) {
+		t.Fatalf("scattered mode produced %d flows, want %d", len(rndFlows), len(seqFlows))
+	}
+	for f := range seqFlows {
+		if !rndFlows[f] {
+			t.Fatalf("scattered mode missing flow %+v", f)
+		}
+	}
+	if consecutive > 20 {
+		t.Errorf("%d consecutive source IPs in scattered mode; expected scrambled order", consecutive)
+	}
+}

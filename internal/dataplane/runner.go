@@ -384,7 +384,7 @@ func (r *Runner) buildGenerators() ([]generator.Generator, error) {
 	for q := range gens {
 		g, err := generator.New(generator.Spec{
 			Cfg: r.cfg, SrcMAC: srcMAC, DstMAC: dstMAC,
-			SrcIP: r.res.SrcIP, Dst: r.res.Dst,
+			Src: r.res.SrcPrefix(), SrcIP: r.res.SrcIP, Dst: r.res.Dst,
 			Queue: q, Queues: r.queues, Frames: r.frames,
 		})
 		if err != nil {

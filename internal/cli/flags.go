@@ -26,6 +26,9 @@ type RunFunc func(ctx context.Context, cfg *config.Config) error
 type options struct {
 	pps        string
 	bps        string
+	srcPort    string
+	dstPort    string
+	packetSize string
 	rxPorts    []string
 	etherHex   string
 	pcapMemory string
@@ -83,7 +86,7 @@ in L1, so --bps 10G means 10G line rate.`,
 		"traffic pattern: "+modeList())
 
 	f.StringVar(&cfg.SrcIP, "src-ip", cfg.SrcIP,
-		"source IPv4 or IPv6 address (default: an address of the selected interface)")
+		"source IPv4 or IPv6 address or CIDR (a CIDR cycles sources across flows; default: an address of the selected interface)")
 	f.StringVar(&cfg.DstIP, "dst-ip", cfg.DstIP,
 		"destination IPv4 or IPv6 address or CIDR (a CIDR cycles destinations across flows)")
 	f.StringVar(&cfg.SrcMAC, "src-mac", cfg.SrcMAC,
@@ -91,20 +94,24 @@ in L1, so --bps 10G means 10G line rate.`,
 	f.StringVar(&cfg.DstMAC, "dst-mac", cfg.DstMAC,
 		"next-hop MAC address (default: resolved from the neighbour and routing tables)")
 
-	f.Uint16Var(&cfg.SrcPort, "src-port", cfg.SrcPort, "first source port; incremented per flow")
-	f.Uint16Var(&cfg.DstPort, "dst-port", cfg.DstPort, "destination port (fixed unless --vary-dst-port)")
+	f.StringVar(&opt.srcPort, "src-port", strconv.Itoa(int(cfg.SrcPort)),
+		"source port, list, or range (e.g. 1024 or 53,1024-65535); single port increments per flow")
+	f.StringVar(&opt.dstPort, "dst-port", strconv.Itoa(int(cfg.DstPort)),
+		"destination port, list, or range (e.g. 9000 or 53,1024-65535); single port is fixed unless --vary-dst-port")
 	f.BoolVar(&cfg.VaryDstPort, "vary-dst-port", cfg.VaryDstPort,
 		"also increment the destination port per flow")
 	f.IntVar(&cfg.Flows, "flows", cfg.Flows, "number of distinct flows to generate (1 = a single flow)")
 	f.StringVar((*string)(&cfg.FlowOrder), "flow-order", string(cfg.FlowOrder),
 		"order flows are walked in: sequential, random")
 
-	f.IntVarP(&cfg.PacketSize, "packet-size", "s", cfg.PacketSize,
-		"total Ethernet frame size in bytes, including the 4-byte FCS")
+	f.StringVarP(&opt.packetSize, "packet-size", "s", strconv.Itoa(cfg.PacketSize),
+		"total Ethernet frame size or range in bytes (e.g. 64 or 1030-1428), including the 4-byte FCS")
 	f.IntVar(&cfg.VLAN, "vlan", cfg.VLAN, "802.1Q VLAN ID to tag frames with (1-4094; 0 = untagged)")
 	f.StringVar(&opt.etherHex, "ethertype", "", "EtherType for --mode raw (e.g. 0x88b5)")
 	f.IntVar(&cfg.PayloadByte, "payload-byte", cfg.PayloadByte,
-		"repeating payload byte value for --mode raw")
+		"repeating payload byte value for --payload pattern / --mode raw")
+	f.StringVar((*string)(&cfg.Payload), "payload", string(cfg.Payload),
+		"payload generator: "+payloadModeList())
 
 	f.DurationVarP(&cfg.Duration, "duration", "d", cfg.Duration,
 		"how long to transmit (0 = until stopped)")
@@ -189,6 +196,38 @@ func applyOptions(cmd *cobra.Command, cfg *config.Config, opt *options) error {
 		}
 		cfg.EtherType = v
 	}
+	if f.Changed("src-port") {
+		ps, err := config.ParsePortSet(opt.srcPort)
+		if err != nil {
+			return fmt.Errorf("--src-port: %w", err)
+		}
+		cfg.SrcPort = ps.First()
+		if ps.IsSingle() {
+			cfg.SrcPortRange = ""
+		} else {
+			cfg.SrcPortRange = strings.TrimSpace(opt.srcPort)
+		}
+	}
+	if f.Changed("dst-port") {
+		ps, err := config.ParsePortSet(opt.dstPort)
+		if err != nil {
+			return fmt.Errorf("--dst-port: %w", err)
+		}
+		cfg.DstPort = ps.First()
+		if ps.IsSingle() {
+			cfg.DstPortRange = ""
+		} else {
+			cfg.DstPortRange = strings.TrimSpace(opt.dstPort)
+		}
+	}
+	if f.Changed("packet-size") {
+		lo, hi, err := config.ParsePacketSize(opt.packetSize)
+		if err != nil {
+			return fmt.Errorf("--packet-size: %w", err)
+		}
+		cfg.PacketSize = lo
+		cfg.PacketSizeMax = hi
+	}
 	if f.Changed("rx-port") {
 		ports, err := config.ParsePorts(strings.Join(opt.rxPorts, ","))
 		if err != nil {
@@ -201,6 +240,7 @@ func applyOptions(cmd *cobra.Command, cfg *config.Config, opt *options) error {
 	cfg.RxMode = config.RxMode(strings.ToLower(strings.TrimSpace(string(cfg.RxMode))))
 	cfg.PCAPTiming = config.PcapTiming(strings.ToLower(strings.TrimSpace(string(cfg.PCAPTiming))))
 	cfg.FlowOrder = config.FlowOrder(strings.ToLower(strings.TrimSpace(string(cfg.FlowOrder))))
+	cfg.Payload = config.PayloadMode(strings.ToLower(strings.TrimSpace(string(cfg.Payload))))
 
 	// Choosing --mode pcap without saying --rx-mode implies nothing about
 	// receiving, but choosing --pcap without --mode is an easy slip to catch.
@@ -253,6 +293,14 @@ func modeList() string {
 func rxModeList() string {
 	parts := make([]string, len(config.RxModes))
 	for i, m := range config.RxModes {
+		parts[i] = string(m)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func payloadModeList() string {
+	parts := make([]string, len(config.PayloadModes))
+	for i, m := range config.PayloadModes {
 		parts[i] = string(m)
 	}
 	return strings.Join(parts, ", ")

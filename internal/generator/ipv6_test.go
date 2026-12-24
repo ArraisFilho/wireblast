@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/atoonk/wireblast/internal/config"
 	"github.com/atoonk/wireblast/internal/packet"
 	"github.com/atoonk/wireblast/internal/stats"
 )
@@ -78,5 +79,60 @@ func TestClassifyIPv6(t *testing.T) {
 	frame[14+6] = 0                   // Next Header: hop-by-hop options
 	if got := classify(frame); got != stats.ClassOther {
 		t.Errorf("an IPv6 extension-header frame classified as %v, want Other", got)
+	}
+}
+
+func TestIPv6SrcCIDRGeneratorAndScatter(t *testing.T) {
+	srcPrefix := netip.MustParsePrefix("2603:c021:c00f:f801::/64")
+	dstPrefix := netip.MustParsePrefix("2001:db8::2/128")
+
+	for _, order := range []config.FlowOrder{config.FlowSequential, config.FlowRandom} {
+		cfg := config.Default()
+		cfg.Mode = config.ModeUDP
+		cfg.PacketSize = 66
+		cfg.Flows = 64
+		cfg.FlowOrder = order
+
+		g, err := New(Spec{
+			Cfg:    &cfg,
+			SrcMAC: [6]byte{2, 0, 0, 0, 0, 1},
+			DstMAC: [6]byte{2, 0, 0, 0, 0, 2},
+			Src:    srcPrefix,
+			Dst:    dstPrefix,
+			Queue:  0,
+			Queues: 1,
+		})
+		if err != nil {
+			t.Fatalf("order=%s: New() = %v", order, err)
+		}
+
+		frame := make([]byte, 256)
+		seen := make(map[netip.Addr]bool, cfg.Flows)
+		var prev netip.Addr
+		consecutive := 0
+		for i := range cfg.Flows {
+			n, cls := g.Next(frame)
+			if cls != stats.ClassUDP || n != 62 {
+				t.Fatalf("order=%s: frame %d len=%d cls=%v, want 62/UDP", order, i, n, cls)
+			}
+			// Ethernet (14) + IPv6 src offset (8) = 22..38
+			var raw [16]byte
+			copy(raw[:], frame[22:38])
+			src := netip.AddrFrom16(raw)
+			if !srcPrefix.Contains(src) {
+				t.Fatalf("order=%s: frame %d src %s outside %s", order, i, src, srcPrefix)
+			}
+			seen[src] = true
+			if i > 0 && src == prev.Next() {
+				consecutive++
+			}
+			prev = src
+		}
+		if len(seen) != cfg.Flows {
+			t.Errorf("order=%s: got %d distinct IPv6 source addresses, want %d", order, len(seen), cfg.Flows)
+		}
+		if order == config.FlowRandom && consecutive > 10 {
+			t.Errorf("order=random: %d consecutive IPv6 source addresses; expected scattered order", consecutive)
+		}
 	}
 }

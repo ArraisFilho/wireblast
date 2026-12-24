@@ -67,13 +67,13 @@ var allFields = []field{
 		},
 	},
 	{
-		key: "src-ip", label: "Source IP",
-		help: "left blank, an address of the interface is used",
+		key: "src-ip", label: "Source IP or CIDR",
+		help: "a CIDR cycles sources across flows; left blank, an address of the interface is used",
 		show: func(c *config.Config) bool { return usesIP(c) },
 		get:  func(c *config.Config) string { return c.SrcIP },
 		set: func(c *config.Config, v string) error {
 			if v = strings.TrimSpace(v); v != "" {
-				if _, err := config.ParseHostIP(v); err != nil {
+				if _, err := config.ParseIPOrCIDR(v); err != nil {
 					return err
 				}
 			}
@@ -112,16 +112,16 @@ var allFields = []field{
 		},
 	},
 	{
-		key: "src-port", label: "Source port", help: "the first port; it increments per flow",
+		key: "src-port", label: "Source port", help: "port, list, or range (e.g. 1024 or 53,1024-65535)",
 		show: func(c *config.Config) bool { return usesIP(c) },
-		get:  func(c *config.Config) string { return strconv.Itoa(int(c.SrcPort)) },
-		set:  func(c *config.Config, v string) error { return setPort(&c.SrcPort, v) },
+		get:  func(c *config.Config) string { return c.SrcPortDisplay() },
+		set:  func(c *config.Config, v string) error { return setPortOrRange(&c.SrcPort, &c.SrcPortRange, v) },
 	},
 	{
-		key: "dst-port", label: "Destination port", help: "fixed across flows",
+		key: "dst-port", label: "Destination port", help: "port, list, or range (e.g. 9000 or 53,1024-65535)",
 		show: func(c *config.Config) bool { return usesIP(c) },
-		get:  func(c *config.Config) string { return strconv.Itoa(int(c.DstPort)) },
-		set:  func(c *config.Config, v string) error { return setPort(&c.DstPort, v) },
+		get:  func(c *config.Config) string { return c.DstPortDisplay() },
+		set:  func(c *config.Config, v string) error { return setPortOrRange(&c.DstPort, &c.DstPortRange, v) },
 	},
 	{
 		key: "flows", label: "Flows", help: "1 is a single flow; each flow keeps a stable tuple",
@@ -138,22 +138,31 @@ var allFields = []field{
 	},
 	{
 		key: "packet-size", label: "Packet size",
-		help: "total Ethernet frame bytes, including the 4-byte FCS",
+		help: "total Ethernet frame bytes or range (e.g. 64 or 1030-1428), including 4-byte FCS",
 		show: func(c *config.Config) bool {
 			return c.Transmits() && c.Mode != config.ModeIMIX && c.Mode != config.ModePCAP
 		},
-		get: func(c *config.Config) string { return strconv.Itoa(c.PacketSize) },
+		get: func(c *config.Config) string { return config.FormatPacketSize(c.PacketSize, c.PacketSizeMax) },
 		set: func(c *config.Config, v string) error {
-			n, err := strconv.Atoi(strings.TrimSpace(v))
+			lo, hi, err := config.ParsePacketSize(v)
 			if err != nil {
-				return fmt.Errorf("must be a whole number")
+				return err
 			}
-			if n < config.MinPacketSize || n > config.MaxPacketSize {
+			if lo < config.MinPacketSize || lo > config.MaxPacketSize || (hi != 0 && hi > config.MaxPacketSize) {
 				return fmt.Errorf("must be between %d and %d", config.MinPacketSize, config.MaxPacketSize)
 			}
-			c.PacketSize = n
+			c.PacketSize = lo
+			c.PacketSizeMax = hi
 			return nil
 		},
+	},
+	{
+		key: "payload", label: "Payload", kind: fieldChoice,
+		choices: payloadModeChoices(),
+		help:    "pattern repeats one byte; random, quic, or dns generates per-packet payloads",
+		show:    func(c *config.Config) bool { return c.Transmits() && c.Mode != config.ModePCAP },
+		get:     func(c *config.Config) string { return string(c.EffectivePayload()) },
+		set:     func(c *config.Config, v string) error { c.Payload = config.PayloadMode(v); return nil },
 	},
 	{
 		key: "ethertype", label: "EtherType", help: "hex, e.g. 0x88b5",
@@ -330,13 +339,27 @@ func visibleFields(c *config.Config) []field {
 	return out
 }
 
-func setPort(dst *uint16, v string) error {
-	n, err := strconv.ParseUint(strings.TrimSpace(v), 10, 16)
+func setPortOrRange(dst *uint16, dstRange *string, v string) error {
+	v = strings.TrimSpace(v)
+	ps, err := config.ParsePortSet(v)
 	if err != nil {
-		return fmt.Errorf("must be a port number, 0-65535")
+		return err
 	}
-	*dst = uint16(n)
+	*dst = ps.First()
+	if ps.IsSingle() {
+		*dstRange = ""
+	} else {
+		*dstRange = v
+	}
 	return nil
+}
+
+func payloadModeChoices() []string {
+	out := make([]string, len(config.PayloadModes))
+	for i, m := range config.PayloadModes {
+		out[i] = string(m)
+	}
+	return out
 }
 
 func yesNo(b bool) string {
