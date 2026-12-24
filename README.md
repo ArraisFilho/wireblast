@@ -107,6 +107,38 @@ They cover benchmarking a link, IMIX, PCAP replay, flow hashing, VLAN tagging, r
 
 ---
 
+## Extended Traffic Simulation Options
+
+This fork adds flexible port ranges, source CIDR support, variable packet sizes, and protocol-aware payloads (for both IPv4 and IPv6):
+
+- **Port lists & ranges (`--src-port`, `--dst-port`)**: Accept single ports, comma-separated lists, and inclusive ranges (e.g. `53,123,443,1024-65535`).
+- **Source CIDR (`--src-ip`)**: Accepts either a single IP or a CIDR block (e.g. `10.0.0.0/24`, `2603:c021:c00f:f801::/64`), rotating or scattering source IPs across flows.
+- **Variable packet size (`--packet-size`)**: Accepts a fixed size (`1400`) or an inclusive range (`1030-1428`) drawn uniformly per packet.
+- **Payload modes (`--payload`)**:
+  - `pattern` (default): standard repeating byte pattern.
+  - `random`: high-entropy pseudorandom bytes per packet.
+  - `quic`: RFC 9000 QUIC v1 Initial Long Header + random payload.
+  - `dns`: RFC 1035 DNS query header (`example.com IN A`) with per-packet random Transaction ID.
+- **Flow scattering (`--flow-order random`)**: Randomizes source/destination IPs and ports across all generated flows.
+
+```bash
+# Example: IPv6 UDP with source/destination port ranges, variable size, and random payload
+sudo wireblast --start --yes -i enp0s6 --queues 4 \
+  --mode udp --dst-ip 2804:4bc:7::/64 \
+  --src-port 53,1024-65535 --dst-port 80,443,1024-65535 \
+  --packet-size 1030-1428 --payload random \
+  --flows 10240 --flow-order random -d 2m
+
+# Example: QUIC-like traffic on UDP/443
+sudo wireblast --start --yes -i enp0s6 --queues 4 \
+  --mode udp --dst-ip 2804:4bc:7::2 \
+  --src-port 1024-65535 --dst-port 443 \
+  --packet-size 1200-1380 --payload quic \
+  --flows 10240 --flow-order random -d 2m
+```
+
+---
+
 ## Direct Verbs on ConnectX cards
 
 On a Mellanox/NVIDIA ConnectX card Wireblast can bypass AF_XDP entirely and
